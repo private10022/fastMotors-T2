@@ -1,1 +1,1239 @@
+--!strict
+--!optimize 2
 
+--[[
+This is free and unencumbered software released into the public domain.
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+For more information, please refer to <https://unlicense.org>
+
+fastMotors T2 v1.0 | 2026 | fastMotors Inc.
+]]
+
+local settings = {
+	---------------------------------------------------------
+	speed = 50; -- Speed of the elevator
+	min_speed = 20;
+	
+	accel = 5; -- Studs to accelerate
+	decel = 15; -- Studs close to the floor to slow down
+	
+	delay_time = 1; -- Seconds before the elevator starts moving
+	---------------------------------------------------------
+	
+	btns = {
+		-- Buttons
+		activated = Color3.fromRGB(0, 0, 255);
+		deactivated = Color3.fromRGB(0, 0, 0);
+		
+		custom_lights = {
+			-- Inside the cab only
+			["call"] = {
+				activated = Color3.fromRGB(196, 40, 28);
+				deactivated = Color3.fromRGB(0, 0, 0);
+			};
+		};
+	};
+	doors = {
+		open_speed = 2.5;
+		open_time = 10; -- ADA Compliant Margin
+		
+		close_speed = 2.5;
+		close_time = 1; -- Delay until elevator starts moving
+		
+		hits = 5; -- Hits before elevator nudges
+		
+		tween_type = Enum.EasingStyle.Sine;
+	};
+	lrns = {
+		-- Lanterns
+		activated = Color3.fromRGB(0,0,255);
+		deactivated = Color3.fromRGB(70,70,70);
+		
+		ring_on_call = false; 
+		ring_on_arrival = true; 
+	};
+	
+	---------------------------------------------------------
+	
+	sounds = {
+		chimeUp = 129519806992449;
+		chimeDown = 115113175621729;
+		
+		nudge = 106484567921694;
+		alarm = 140658305464413;
+		
+		btnclick = 157954122;
+		
+		floor_pass_chime = 71455782881249;
+	};
+	
+	---------------------------------------------------------
+	
+	realistic_buttons = {
+		tweened_colors = true; -- smooth tween colors transition
+		tween_color_time = 0.25;
+		
+		animated_buttons = true; -- anim tewen button press
+		animated_time = 0.25;
+		animate_only = "X"; -- position to tween
+		animate_depth = 0.005; -- how far the button travels when pressed
+		animate_style = Enum.EasingStyle.Sine;
+	};
+	
+	---------------------------------------------------------
+}
+
+local car = script.Parent.Car
+local runservice = game:GetService("RunService")
+local tweenservice = game:GetService("TweenService")
+
+local function set_light_color(light:BasePart, color:Color3):()
+	light.Material = Enum.Material.Neon
+	if settings.realistic_buttons.tweened_colors then
+		tweenservice:Create(light, TweenInfo.new(settings.realistic_buttons.tween_color_time), {Color = color}):Play()
+	else
+		light.Color = color
+	end
+end
+
+local press_animations:{[BasePart]:{conn:RBXScriptConnection, value:NumberValue, tween:Tween, last:number}} = {}
+
+local function animate_button_press(button:BasePart?):()
+	if not button or not settings.realistic_buttons.animated_buttons then
+		return
+	end
+	local axis = string.upper(tostring(settings.realistic_buttons.animate_only))
+	local depth = settings.realistic_buttons.animate_depth
+	local direction:Vector3
+	if axis == "X" then
+		direction = Vector3.new(-1, 0, 0)
+	elseif axis == "Y" then
+		direction = Vector3.new(0, -1, 0)
+	elseif axis == "Z" then
+		direction = Vector3.new(0, 0, -1)
+	else
+		return
+	end
+
+	local existing = press_animations[button]
+	if existing then
+		existing.conn:Disconnect()
+		existing.tween:Cancel()
+		button.CFrame = button.CFrame * CFrame.new(direction * -existing.last)
+		existing.value:Destroy()
+		press_animations[button] = nil
+	end
+
+	local value = Instance.new("NumberValue")
+	value.Value = 0
+	local last = 0
+	local conn = value.Changed:Connect(function(v:number):()
+		button.CFrame = button.CFrame * CFrame.new(direction * (v - last))
+		last = v
+		local record = press_animations[button]
+		if record then
+			record.last = v
+		end
+	end)
+	local info = TweenInfo.new(settings.realistic_buttons.animated_time / 2, settings.realistic_buttons.animate_style)
+	local tween = tweenservice:Create(value, info, {Value = depth})
+	press_animations[button] = {conn = conn, value = value, tween = tween, last = 0}
+	tween.Completed:Connect(function(state:Enum.PlaybackState):()
+		if state == Enum.PlaybackState.Cancelled then
+			return
+		end
+		local back = tweenservice:Create(value, info, {Value = 0})
+		if press_animations[button] then
+			press_animations[button].tween = back
+		end
+		back.Completed:Connect(function(state2:Enum.PlaybackState):()
+			if state2 == Enum.PlaybackState.Cancelled then
+				return
+			end
+			press_animations[button] = nil
+			conn:Disconnect()
+			value:Destroy()
+		end)
+		back:Play()
+	end)
+	tween:Play()
+end
+
+local rider_welds:{[BasePart]:WeldConstraint} = {}
+local rider_scan_conn:RBXScriptConnection? = nil
+local inspection_controls = car:FindFirstChild("Inspection_Controls")
+
+local function unweld_rider(root:BasePart):()
+	local weld = rider_welds[root]
+	if weld then
+		rider_welds[root] = nil
+		weld:Destroy()
+	end
+end
+
+local function scan_riders():()
+	local platform = car:FindFirstChild("Platform")
+	if not platform then
+		return
+	end
+	local cab_height = 8
+	local region_cf = platform.CFrame * CFrame.new(0, platform.Size.Y / 2 + cab_height / 2, 0)
+	local region_size = Vector3.new(platform.Size.X, cab_height, platform.Size.Z)
+
+	local inside = {}
+	for _, part in workspace:GetPartBoundsInBox(region_cf, region_size) do
+		local root = part.AssemblyRootPart
+		if root and not root:IsDescendantOf(script.Parent) and not root.Anchored then
+			inside[root] = true
+		end
+	end
+	
+	for root in inside do
+		if not rider_welds[root] then
+			local weld = Instance.new("WeldConstraint")
+			weld.Name = "ElevatorRiderWeld"
+			weld.Part0 = car:FindFirstChild("Platform")
+			weld.Part1 = root
+			weld.Parent = car
+			rider_welds[root] = weld
+		end
+	end
+end
+
+local function stop_rider_welds():()
+	if rider_scan_conn then
+		rider_scan_conn:Disconnect()
+		rider_scan_conn = nil
+	end
+	for root in rider_welds do
+		unweld_rider(root)
+	end
+end
+
+script.Parent.Values.Running.Changed:Connect(function(is_running:boolean):()
+	if is_running then
+		scan_riders() 
+		if not rider_scan_conn then
+			rider_scan_conn = runservice.PostSimulation:Connect(scan_riders)
+		end
+	else
+		stop_rider_welds()
+	end
+end)
+if script.Parent.Values.Running.Value then
+	scan_riders()
+	rider_scan_conn = runservice.PostSimulation:Connect(scan_riders)
+end
+
+local function is_out_of_service(): boolean
+	local values = script.Parent.Values
+	local mode = values:FindFirstChild("Mode")
+	if mode and mode:IsA("StringValue") and mode.Value == "MANUAL" then
+		return true
+	end
+	local stopped = values:FindFirstChild("Stopped")
+	if stopped and stopped:IsA("BoolValue") and stopped.Value then
+		return true
+	end
+	return false
+end
+
+local door_state = false
+local running = false
+local null = nil
+local queue = {}
+local call_directions: {[number]: number} = {} 
+local busy = false 
+local lantern_direction = 0 
+local speed = 0
+
+local call_door: (number)->()
+local go_to: (number)->()
+local dispatch_queue: ()->()
+local order_queue: (number, string, number?)->()
+local lantern_ring: (number, number)->()
+local lanterns_off: (number)->()
+local all_lanterns_off: ()->()
+
+local api = Instance.new("BindableFunction")
+api.Name = "T2"
+api.Parent = script.Parent
+
+local function play_sound(id:number,where:any)
+	local sound = Instance.new("Sound")
+	sound.SoundId = `rbxassetid://{id}`
+	if where then
+		sound.Parent = where
+	else
+		sound.Parent = script.Parent
+	end
+	sound:Play()
+end
+	
+local function detect_floor()
+	local closestFloor = nil
+	local shortestDistance = math.huge
+	local carY = car.Platform.Position.Y
+
+	for _, floor in script.Parent.Floors:GetChildren() do
+		local level = floor:FindFirstChild("Level")
+		if level then
+			local distance = math.abs(carY - level.Position.Y)
+			if distance < shortestDistance then
+				shortestDistance = distance
+				closestFloor = floor
+			end
+		end
+	end
+
+	if closestFloor then
+		print(`Current floor: {closestFloor.Name}`)
+		script.Parent.Values.Current_Floor.Value = tonumber(closestFloor.Name)
+		return closestFloor.Name 
+	end
+end
+
+local function detect_distance()
+	local closestFloor = nil
+	local shortestDistance = math.huge
+	local carY = car.Platform.Position.Y
+
+	for _, floor in script.Parent.Floors:GetChildren() do
+		local level = floor:FindFirstChild("Level")
+		if level then
+			local distance = math.abs(carY - level.Position.Y)
+			if distance < shortestDistance then
+				shortestDistance = distance
+				closestFloor = floor
+			end
+		end
+	end
+
+	if closestFloor then
+		return shortestDistance
+	end
+end
+
+local door_touched_connections: {RBXScriptConnection} = {}
+
+local door_session = 0
+
+local active_move_connection: RBXScriptConnection? = nil
+
+local function force_close_doors()
+	door_session += 1
+	for _, conn in door_touched_connections do
+		conn:Disconnect()
+	end
+	table.clear(door_touched_connections)
+
+	local function snap_side(side: Instance?)
+		if not side then
+			return
+		end
+		for _, half_name in {"Left", "Right"} do
+			local half = side:FindFirstChild(half_name)
+			if half then
+				local door = half:FindFirstChild("Door")
+				local close_anim = half:FindFirstChild("Close")
+				if door and close_anim and door:IsA("BasePart") and close_anim:IsA("BasePart") then
+					tweenservice:Create(door, TweenInfo.new(0), {Position = close_anim.Position}):Play()
+				end
+			end
+		end
+	end
+
+	local floor_name = detect_floor()
+	local floor = floor_name and script.Parent.Floors:FindFirstChild(floor_name)
+	if floor then
+		snap_side(floor:FindFirstChild("Front"))
+		snap_side(floor:FindFirstChild("Rear"))
+	end
+	snap_side(script.Parent.Car:FindFirstChild("Front"))
+	snap_side(script.Parent.Car:FindFirstChild("Rear"))
+
+	door_state = false
+	script.Parent.Values.Door_State.Value = false
+end
+
+local function go_to(flr:number)
+	local flr = tostring(flr)
+	local index = script.Parent.Floors:FindFirstChild(flr)
+	local level:BasePart = index:FindFirstChild("Level")
+
+	if level then
+		task.wait(settings.delay_time)
+		local max_speed = settings.speed/1000
+		local min_speed = settings.min_speed/1000
+		local accel = settings.accel/1000
+		local decel = settings.decel/1000
+		if door_state then
+			print(`Doors are open; queueing floor {flr} instead of moving.`)
+			order_queue(tonumber(flr), "add")
+			return
+		elseif not door_state then
+			force_close_doors()
+			if active_move_connection then
+				active_move_connection:Disconnect()
+				active_move_connection = nil
+			end
+			local connection
+			connection = runservice.PostSimulation:Connect(function(deltaTimeSim:number):()
+				local offset = level.Position.Y - car.Platform.Position.Y
+				local distance = math.abs(offset)
+				local direction = math.sign(offset)
+				running = true
+				script.Parent.Values.Running.Value = true
+				script.Parent.Values.Direction.Value = direction
+				script.Parent.Values.Speed.Value = speed * direction
+				if distance < settings.decel then
+					speed -= decel * deltaTimeSim
+					script.Parent.Values.Speed.Value = speed * direction
+					if speed < min_speed then
+						script.Parent.Values.Speed.Value = speed * direction
+						speed = min_speed
+					end
+				elseif distance >= accel then
+					speed += accel * deltaTimeSim
+					script.Parent.Values.Speed.Value = speed * direction 
+					if speed > max_speed then
+						script.Parent.Values.Speed.Value = speed * direction 
+						speed = max_speed
+					end
+				end
+				script.Parent.Values.Speed.Value = speed * direction 
+				if speed >= distance then
+					running = false
+					script.Parent.Values.Running.Value = false
+					script.Parent.Values.Speed.Value = speed * direction
+					car:TranslateBy(Vector3.new(0, offset, 0))
+					script.Parent.Values.Speed.Value = 0
+					script.Parent.Values.Direction.Value = 0
+					speed = 0
+					connection:Disconnect()
+					active_move_connection = nil
+					if settings.lrns.ring_on_arrival then
+						local call_dir = call_directions[tonumber(flr)]
+						lantern_ring(tonumber(flr), call_dir or direction)
+					end
+					call_door(tonumber(flr))
+					dispatch_queue()
+				else
+					script.Parent.Values.Speed.Value = speed * direction 
+					car:TranslateBy(Vector3.new(0, speed * direction, 0))
+				end
+				print(`{speed} 			| {distance} 		| 		{direction}`)
+			end)
+			active_move_connection = connection
+		end
+	end
+end
+
+function dispatch_queue()
+	if is_out_of_service() then
+		return
+	end
+	if busy or door_state or #queue == 0 then
+		return
+	end
+	local next_floor = table.remove(queue, 1)
+	local floor = script.Parent.Floors:FindFirstChild(tostring(next_floor))
+	if not floor or not floor:FindFirstChild("Level") then
+		print(`T2 - Floor {next_floor} is missing; call dropped.`)
+		return
+	end
+	print(`Dispatching cab to floor {next_floor}.`)
+	busy = true
+	go_to(tonumber(next_floor))
+end
+
+
+local function collect_doors(flr:number)
+	local floor = script.Parent.Floors:FindFirstChild(tostring(flr))
+	local front = floor and floor:FindFirstChild("Front")
+	local cab_front = script.Parent.Car:FindFirstChild("Front")
+	if not front or not cab_front then
+		return nil
+	end
+	local set = {}
+	for _, side in {front, cab_front} do
+		for _, half_name in {"Left", "Right"} do
+			local half = side:FindFirstChild(half_name)
+			local door = half and half:FindFirstChild("Door")
+			local open_anim = half and half:FindFirstChild("Open")
+			local close_anim = half and half:FindFirstChild("Close")
+			if door and open_anim and close_anim then
+				local info = TweenInfo.new(settings.doors.open_speed, settings.doors.tween_type)
+				table.insert(set, {
+					door = door,
+					open = tweenservice:Create(door, info, {Position = open_anim.Position}),
+					close = tweenservice:Create(door, info, {Position = close_anim.Position}),
+				})
+			end
+		end
+	end
+	return set
+end
+
+local function door_distance(flr:number)
+	local floor = script.Parent.Floors:FindFirstChild(tostring(flr))
+	local level = floor and floor:FindFirstChild("Level")
+	if not level then
+		return math.huge
+	end
+	return math.abs(car.Platform.Position.Y - level.Position.Y)
+end
+
+local function reset_floor_lights(flr:number)
+	local cab_button = script.Parent.Car.Buttons:FindFirstChild(tostring(flr))
+	if cab_button then
+		local l = cab_button:FindFirstChild("Light")
+		if l then
+			set_light_color(l, settings.btns.deactivated)
+		end
+	end
+	local floor = script.Parent.Floors:FindFirstChild(tostring(flr))
+	local call_panel = floor and floor:FindFirstChild("Call_Panel")
+	if call_panel then
+		for _, dir in {"Up", "Down"} do
+			local b = call_panel:FindFirstChild(dir)
+			local l = b and b:FindFirstChild("Light")
+			if l then
+				set_light_color(l, settings.btns.deactivated)
+			end
+		end
+	end
+end
+
+local function set_lantern(lantern:BasePart, active:boolean):()
+	if active then
+		lantern.Material = Enum.Material.Neon
+		tweenservice:Create(lantern, TweenInfo.new(0.25), {Color = settings.lrns.activated}):Play()
+	else
+		tweenservice:Create(lantern, TweenInfo.new(0.25), {Color = settings.lrns.deactivated}):Play()
+		lantern.Material = Enum.Material.SmoothPlastic
+	end
+end
+
+function lanterns_off(flr:number)
+	local floor = script.Parent.Floors:FindFirstChild(tostring(flr))
+	local lrns = floor and floor:FindFirstChild("Lanterns")
+	if not lrns then
+		return
+	end
+	local up = lrns:FindFirstChild("Up")
+	local down = lrns:FindFirstChild("Down")
+	if up then
+		set_lantern(up, false)
+	end
+	if down then
+		set_lantern(down, false)
+	end
+	call_directions[tonumber(flr)] = nil
+	script.Parent.Values.Lantern_Direction.Value = 0
+end
+
+function all_lanterns_off():()
+	for _, floor in script.Parent.Floors:GetChildren() do
+		local flr = tonumber(floor.Name)
+		if flr then
+			lanterns_off(flr)
+		end
+	end
+end
+
+function lantern_ring(flr:number,dir:number)
+
+	local floor = script.Parent.Floors:FindFirstChild(tostring(flr))
+	if not floor then
+		return
+	end
+	local lrns = floor:FindFirstChild("Lanterns")
+	if not lrns then
+		return
+	end
+	
+	local up = lrns:FindFirstChild("Up")
+	local down = lrns:FindFirstChild("Down")
+
+	if dir == 1 then
+		if up then
+			set_lantern(up, true)
+		end
+		if down then
+			set_lantern(down, false)
+		end
+		play_sound(settings.sounds.chimeUp, up)
+	elseif dir == -1 then
+		if down then
+			set_lantern(down, true)
+		end
+		if up then
+			set_lantern(up, false)
+		end
+		play_sound(settings.sounds.chimeDown, down)
+	else
+		if up then
+			set_lantern(up, true)
+		end
+		if down then
+			set_lantern(down, true)
+		end
+	end
+	script.Parent.Values.Lantern_Direction.Value = dir
+	
+end
+
+function call_door(flr:number)
+	if is_out_of_service() then
+		print(`T2 - Elevator is out of service; ignoring door open request for floor {flr}.`)
+		return
+	end
+	if active_move_connection then
+		print(`Cab is moving; ignoring door open request for floor {flr}.`)
+		return
+	elseif door_state then
+		return
+	elseif door_distance(flr) >= 0.2 then
+		print("doors unable to open")
+		return
+	end
+
+	local set = collect_doors(flr)
+	if not set then
+		print("No front door")
+		return
+	end
+
+	door_session += 1
+	local my_session = door_session
+
+	door_state = true
+	script.Parent.Values.Door_State.Value = true
+
+	for index = #queue, 1, -1 do
+		if queue[index] == flr then
+			table.remove(queue, index)
+		end
+	end
+	reset_floor_lights(flr)
+
+	for _, d in set do
+		d.open:Play()
+	end
+
+
+	local touched = false
+	local nudges = 0
+	for _, d in set do
+		local conn = d.door.Touched:Connect(function(Basepart:BasePart):()
+			if my_session == door_session and (Basepart.Name == "Head" or Basepart.Name == "HumanoidRootPart") then
+				touched = true
+			end
+		end)
+		table.insert(door_touched_connections, conn)
+	end
+
+	local timer = settings.doors.open_time
+	while my_session == door_session do
+		task.wait(0.25)
+		timer -= 0.25
+		if touched then
+			touched = false
+			nudges += 1
+			if nudges >= settings.doors.hits then
+				play_sound(settings.sounds.nudge)
+				break
+			end
+			timer = settings.doors.open_time / 1.25
+		elseif timer <= 0 then
+			break
+		end
+	end
+
+	if my_session ~= door_session then
+		return
+	end
+
+	for _, conn in door_touched_connections do
+		conn:Disconnect()
+	end
+	table.clear(door_touched_connections)
+
+	for _, d in set do
+		d.open:Cancel()
+		d.close:Play()
+	end
+	task.wait(settings.doors.close_speed)
+
+	if my_session ~= door_session then
+		return
+	end
+
+	door_state = false
+	script.Parent.Values.Door_State.Value = false
+	lanterns_off(flr)
+	busy = false
+	dispatch_queue()
+end
+
+function manual_close(flr:number)
+	if is_out_of_service() then
+		print(`T2 - Elevator is out of service; ignoring door close request for floor {flr}.`)
+		return
+	end
+	if active_move_connection then
+		print(`Cab is moving; ignoring door close request for floor {flr}.`)
+		return
+	elseif door_distance(flr) >= 0.2 then
+		print("doors unable to close")
+		return
+	end
+
+	local set = collect_doors(flr)
+	if not set then
+		print("No front door")
+		return
+	end
+	door_session += 1
+	for _, conn in door_touched_connections do
+		conn:Disconnect()
+	end
+	table.clear(door_touched_connections)
+
+	for _, d in set do
+		d.open:Cancel()
+		d.close:Play()
+	end
+	task.wait(settings.doors.close_speed)
+
+	door_state = false
+	script.Parent.Values.Door_State.Value = false
+	lanterns_off(flr)
+	busy = false
+	dispatch_queue()
+end
+
+script.Parent.Values.Current_Floor.Value = tonumber(detect_floor())
+
+function order_queue(flr:number,command:string,dir:number?)
+	if is_out_of_service() then
+		print(`T2 - Elevator is out of service; ignoring call to floor {flr}.`)
+		return
+	end
+	if flr == script.Parent.Values.Current_Floor.Value then
+		print(`Current call floor {flr} is currently where the cab is.`)
+		return
+	end
+	if command == "remove" then
+		print(`Removing {flr} from the queue.`)
+		for index = #queue, 1, -1 do
+			if queue[index] == flr then
+				table.remove(queue, index)
+			end
+		end
+		call_directions[flr] = nil
+		return
+	end
+	for _, queued in queue do
+		if queued == flr then
+			return
+			end
+	end
+	if dir and dir ~= 0 then
+		call_directions[flr] = dir
+	end
+	print(`Added {flr} to the queue.`)
+	table.insert(queue, flr)
+	dispatch_queue()
+end
+api.OnInvoke = function(cmd:string,arg:any):any
+	if cmd == "call" then
+		if is_out_of_service() then
+			print("T2 - Elevator is out of service; ignoring API call.")
+		else
+			go_to(arg)
+		end
+	elseif cmd == "detect_floor" then
+		return detect_floor()
+	elseif cmd == "detect_distance" then
+		return detect_distance()
+	elseif cmd == "open_door" then
+		call_door(arg)
+	else
+		print(`T2 - SYNTAX ERROR | CALL WILL NOT BE PROCESSED`)
+		print(`T2 - ARGUMENT: {arg}| COMMAND: {cmd}| TIME: {os.time()} | AT {script.Parent}`)
+	end
+end
+
+local last_y = car:GetPivot().Position.Y
+
+runservice.PostSimulation:Connect(function(deltaTimeSim:number):()
+	local current_y = car.Platform.Position.Y
+	if current_y ~= last_y then
+		for _, v in script.Parent.Floors:GetChildren() do
+			local level:BasePart = v:FindFirstChild("Level")
+			local passed_down = (last_y < level.Position.Y and current_y >= level.Position.Y)
+			local passed_up = (last_y > level.Position.Y and current_y <= level.Position.Y)
+			if passed_up or passed_down then
+				local lvl = tonumber(v.Name)
+				play_sound(settings.sounds.floor_pass_chime,car.Platform)
+				if lvl then
+					script.Parent.Values.Current_Floor.Value = lvl
+				end
+				break
+			end
+		end
+	end
+	last_y = current_y
+end)
+for _, v in script.Parent.Floors:GetChildren() do
+	local call_panel = v:FindFirstChild("Call_Panel")
+	local up = call_panel:FindFirstChild("Up")
+	local down = call_panel:FindFirstChild("Down")
+	
+	if up then
+		local cd = Instance.new("ClickDetector")
+		cd.Parent = up.Button
+		cd.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = up:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+			else
+				animate_button_press(up:FindFirstChild("Button"))
+				set_light_color(light, settings.btns.activated)
+				task.wait(0.05)
+				local flr = detect_floor()
+				play_sound(settings.sounds.btnclick,up)
+				set_light_color(light, settings.btns.deactivated)
+				if flr == v.Name then
+					if not is_out_of_service() and settings.lrns.ring_on_arrival then
+						lantern_ring(tonumber(v.Name), 1)
+					end
+					call_door(tonumber(v.Name))
+					set_light_color(light, settings.btns.deactivated)
+				else
+					order_queue(tonumber(v.Name), "add", 1)
+					if not is_out_of_service() and settings.lrns.ring_on_call then
+						lantern_ring(tonumber(v.Name), 1)
+					end
+					set_light_color(light, settings.btns.activated)
+				end
+			end
+		end)
+	elseif not up then
+	end
+	if down then
+		local cd = Instance.new("ClickDetector")
+		cd.Parent = down.Button
+		cd.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = down:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+			else
+				animate_button_press(down:FindFirstChild("Button"))
+				set_light_color(light, settings.btns.activated)
+				task.wait(0.05)
+				local flr = detect_floor()
+				play_sound(settings.sounds.btnclick,down)
+				set_light_color(light, settings.btns.deactivated)
+				if flr == v.Name then
+					if not is_out_of_service() and settings.lrns.ring_on_arrival then
+						lantern_ring(tonumber(v.Name), -1)
+					end
+					call_door(tonumber(v.Name))
+					set_light_color(light, settings.btns.deactivated)
+				else
+					order_queue(tonumber(v.Name), "add", -1)
+					if not is_out_of_service() and settings.lrns.ring_on_call then
+						lantern_ring(tonumber(v.Name), -1)
+					end
+					set_light_color(light, settings.btns.activated)
+				end
+			end
+		end)
+	elseif not down then
+	end
+end
+
+for _, v in script.Parent.Car.Buttons:GetChildren() do
+	if v.Name == "Alarm" then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local drag_detector = Instance.new("DragDetector")
+		local sound = Instance.new("Sound")
+		sound.Parent = car.Platform
+		sound.SoundId = `rbxassetid://{tostring(settings.sounds.alarm)}`
+		sound.Looped = true
+		drag_detector.Parent = button
+		if not light then print("no light") end
+		drag_detector.MaxForce = 0
+		drag_detector.MaxTorque = 0
+		drag_detector.Responsiveness = 0
+		drag_detector.MaxDragTranslation = Vector3.new(0,0,0)
+		drag_detector.MinDragTranslation = Vector3.new(0,0,0)
+		drag_detector.DragStyle = Enum.DragDetectorDragStyle.Scriptable
+		drag_detector.DragStart:Connect(function(player)
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			sound:Play()
+		end)
+		drag_detector.DragEnd:Connect(function(player)
+			set_light_color(light, settings.btns.deactivated)
+			sound:Stop()
+		end)
+	elseif v.Name == "Close_Front" then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			manual_close(tonumber(detect_floor()))
+			task.wait(0.05)
+			set_light_color(light, settings.btns.deactivated)
+		end)
+	elseif v.Name == "Open_Front" then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			call_door(tonumber(detect_floor()))
+			task.wait(0.05)
+			set_light_color(light, settings.btns.deactivated)
+		end)
+	elseif v.Name == "Close_Rear" then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			manual_close(tonumber(detect_floor()))
+			task.wait(0.05)
+			set_light_color(light, settings.btns.deactivated)
+		end)
+	elseif v.Name == "Open_Rear" then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			call_door(tonumber(detect_floor()))
+			task.wait(0.05)
+			set_light_color(light, settings.btns.deactivated)
+		end)
+	elseif script.Parent.Floors:FindFirstChild(v.Name) then
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			local flr = tonumber(v.Name)
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			if flr and flr == script.Parent.Values.Current_Floor.Value then
+				task.wait(0.05)
+				set_light_color(light, settings.btns.deactivated)
+			elseif flr then
+				order_queue(flr, "add")
+			end
+		end)
+	else
+		local button:BasePart = v:FindFirstChild("Button")
+		local light:BasePart = v:FindFirstChild("Light")
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = button
+		click_detector.MouseClick:Connect(function(plr:Player):()
+			print("T2 - Will not be assigned a function.")
+			local light:BasePart = v:FindFirstChild("Light")
+			if not light then
+				print("T2 - Light is missing or has been deleted by another instance")
+				return
+			end
+			animate_button_press(button)
+			set_light_color(light, settings.btns.activated)
+			play_sound(settings.sounds.btnclick,button)
+			task.wait(0.05)
+			set_light_color(light, settings.btns.deactivated)
+		end)
+	end
+end
+
+if inspection_controls then
+	local auto_manual = inspection_controls:FindFirstChild("AutoManual")
+	local auto_manual_on = auto_manual and auto_manual:FindFirstChild("Manual") -- shown in MANUAL mode
+	local auto_manual_off = auto_manual and auto_manual:FindFirstChild("Auto") -- shown in AUTO mode
+
+	local stop = inspection_controls:FindFirstChild("Stop")
+	local stop_on = stop and stop:FindFirstChild("On")
+	local stop_off = stop and stop:FindFirstChild("Off")
+
+	local up = inspection_controls:FindFirstChild("Up")
+	local down = inspection_controls:FindFirstChild("Down")
+
+	local mode_value = script.Parent.Values:FindFirstChild("Mode")
+	if not mode_value or not mode_value:IsA("StringValue") then
+		if mode_value then
+			mode_value:Destroy()
+		end
+		mode_value = Instance.new("StringValue")
+		mode_value.Name = "Mode"
+		mode_value.Parent = script.Parent.Values
+	end
+	mode_value.Value = "AUTO"
+
+	local stopped_value = script.Parent.Values:FindFirstChild("Stopped")
+	if not stopped_value or not stopped_value:IsA("BoolValue") then
+		if stopped_value then
+			stopped_value:Destroy()
+		end
+		stopped_value = Instance.new("BoolValue")
+		stopped_value.Name = "Stopped"
+		stopped_value.Parent = script.Parent.Values
+	end
+	stopped_value.Value = false
+
+	local out_of_service_value = script.Parent.Values:FindFirstChild("Out_Of_Service")
+	if not out_of_service_value or not out_of_service_value:IsA("BoolValue") then
+		if out_of_service_value then
+			out_of_service_value:Destroy()
+		end
+		out_of_service_value = Instance.new("BoolValue")
+		out_of_service_value.Name = "Out_Of_Service"
+		out_of_service_value.Parent = script.Parent.Values
+	end
+
+	local function update_service_state(): ()
+		out_of_service_value.Value = mode_value.Value == "MANUAL" or stopped_value.Value
+	end
+	update_service_state()
+
+	local inspection_speed = settings.min_speed / 1000
+	local manual_conn: RBXScriptConnection? = nil
+
+	local top_y = -math.huge
+	local bottom_y = math.huge
+	for _, flr in script.Parent.Floors:GetChildren() do
+		local level = flr:FindFirstChild("Level")
+		if level then
+			top_y = math.max(top_y, level.Position.Y)
+			bottom_y = math.min(bottom_y, level.Position.Y)
+		end
+	end
+
+	local function set_stop_visual(is_stopped: boolean)
+		if stop_on then
+			stop_on.Transparency = is_stopped and 0 or 1
+		end
+		if stop_off then
+			stop_off.Transparency = is_stopped and 1 or 0
+		end
+	end
+
+	local function stop_manual_move(): ()
+		if manual_conn then
+			manual_conn:Disconnect()
+			manual_conn = nil
+		end
+		running = false
+		script.Parent.Values.Running.Value = false
+		script.Parent.Values.Speed.Value = 0
+		script.Parent.Values.Direction.Value = 0
+		set_stop_visual(true)
+	end
+
+	local function start_manual_move(direction: number): ()
+		if mode_value.Value ~= "MANUAL" or direction == 0 then
+			return
+		end
+		if stopped_value.Value then
+			print("T2 - Elevator is stopped; manual movement is disabled.")
+			return
+		end
+		if manual_conn then
+			manual_conn:Disconnect()
+			manual_conn = nil
+		end
+		force_close_doors()
+		running = true
+		script.Parent.Values.Running.Value = true
+		script.Parent.Values.Direction.Value = direction
+		set_stop_visual(false)
+		local conn
+		conn = runservice.PostSimulation:Connect(function(deltaTimeSim: number): ()
+			local y = car.Platform.Position.Y
+			if (direction == 1 and y >= top_y) or (direction == -1 and y <= bottom_y) then
+				print("T2 - Manual movement reached the end of the shaft.")
+				stop_manual_move()
+				return
+			end
+			script.Parent.Values.Speed.Value = inspection_speed * direction
+			car:TranslateBy(Vector3.new(0, inspection_speed * direction, 0))
+		end)
+		manual_conn = conn
+	end
+
+	local function set_mode(mode: string): ()
+		mode_value.Value = mode
+		update_service_state()
+		if mode == "MANUAL" then
+			all_lanterns_off()
+			if active_move_connection then
+				active_move_connection:Disconnect()
+				active_move_connection = nil
+			end
+			running = false
+			script.Parent.Values.Running.Value = false
+			script.Parent.Values.Speed.Value = 0
+			script.Parent.Values.Direction.Value = 0
+			table.clear(queue)
+			busy = false
+			if auto_manual_on then
+				auto_manual_on.Transparency = 0
+			end
+			if auto_manual_off then
+				auto_manual_off.Transparency = 1
+			end
+			print("T2 - Inspection mode: MANUAL")
+			local flr = detect_floor()
+			manual_close(tonumber(flr))
+		else
+			stop_manual_move()
+			if auto_manual_on then
+				auto_manual_on.Transparency = 1
+			end
+			if auto_manual_off then
+				auto_manual_off.Transparency = 0
+			end
+			print("T2 - Inspection mode: AUTO")
+			local flr = detect_floor()
+			print("T2 - Releveling")
+			go_to(tonumber(flr))
+		end
+	end
+
+	if auto_manual then
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = auto_manual
+		click_detector.MouseClick:Connect(function(plr: Player): ()
+			play_sound(settings.sounds.btnclick, auto_manual)
+			if mode_value.Value == "AUTO" then
+				set_mode("MANUAL")
+			else
+				set_mode("AUTO")
+			end
+		end)
+	end
+
+	if up then
+		local drag_detector = Instance.new("DragDetector")
+		drag_detector.MaxForce = 0
+		drag_detector.MaxTorque = 0
+		drag_detector.Responsiveness = 0
+		drag_detector.MaxDragTranslation = Vector3.new(0,0,0)
+		drag_detector.MinDragTranslation = Vector3.new(0,0,0)
+		drag_detector.DragStyle = Enum.DragDetectorDragStyle.Scriptable
+		drag_detector.Parent = up
+		drag_detector.DragStart:Connect(function(plr: Player): ()
+			if mode_value.Value ~= "MANUAL" then
+				print("T2 - Up is only available in MANUAL mode.")
+				return
+			end
+			start_manual_move(1)
+		end)
+		drag_detector.DragEnd:Connect(function(plr: Player): ()
+			stop_manual_move()
+		end)
+	end
+
+	if down then
+		local drag_detector = Instance.new("DragDetector")
+		drag_detector.MaxForce = 0
+		drag_detector.MaxTorque = 0
+		drag_detector.Responsiveness = 0
+		drag_detector.MaxDragTranslation = Vector3.new(0,0,0)
+		drag_detector.MinDragTranslation = Vector3.new(0,0,0)
+		drag_detector.DragStyle = Enum.DragDetectorDragStyle.Scriptable
+		drag_detector.Parent = down
+		drag_detector.DragStart:Connect(function(plr: Player): ()
+			if mode_value.Value ~= "MANUAL" then
+				print("T2 - Down is only available in MANUAL mode.")
+				return
+			end
+			start_manual_move(-1)
+		end)
+		drag_detector.DragEnd:Connect(function(plr: Player): ()
+			stop_manual_move()
+		end)
+	end
+
+	if stop then
+		local click_detector = Instance.new("ClickDetector")
+		click_detector.Parent = stop
+		click_detector.MouseClick:Connect(function(plr: Player): ()
+			play_sound(settings.sounds.btnclick, stop)
+			if stopped_value.Value then
+				stopped_value.Value = false
+				set_stop_visual(false)
+				update_service_state()
+				print("T2 - Stop released; elevator back in service.")
+			else
+				if active_move_connection then
+					active_move_connection:Disconnect()
+					active_move_connection = nil
+				end
+				stop_manual_move()
+				table.clear(queue)
+				busy = false
+				stopped_value.Value = true
+				update_service_state()
+				all_lanterns_off()
+				print("T2 - Elevator has the safety broken!")
+			end
+		end)
+	end
+elseif not inspection_controls then
+	print("T2 - inspection controls either missing or has been deleted by an another instance")
+end
